@@ -448,15 +448,22 @@ enum WindowCatalog {
             }
             return
         }
-        // As AltTab does it: first make the app the front one with this window (one window-server call), then
-        // restore and raise the window, and nothing after that. Activating the app again once the window was
-        // coming back (it used to be activated twice, after the restore) made Opera redraw it: its page flashed
-        // blank for a moment.
         let match = axWindow(for: window, pid: app.processIdentifier)
+        let isMinimised = match.map { axBool($0, kAXMinimizedAttribute) == true } ?? false
+        // A minimized window can still belong to the active app. Restoring it already makes it key; switching
+        // focus away and back, or raising it again during the animation, can make Opera repaint a blank page.
+        if let match, isMinimised, app.isActive {
+            AXUIElementSetAttributeValue(match, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            return
+        }
+        // Otherwise hand focus over before restoring, with no second focus request during the animation.
         let fronted = SkyLight.focus(window: window.id, pid: app.processIdentifier)
         if let match {
-            AXUIElementSetAttributeValue(match, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            AXUIElementPerformAction(match, kAXRaiseAction as CFString)
+            if isMinimised {
+                AXUIElementSetAttributeValue(match, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            } else {
+                AXUIElementPerformAction(match, kAXRaiseAction as CFString)
+            }
         }
         if !fronted { DispatchQueue.main.async { app.activate(options: []) } }
     }

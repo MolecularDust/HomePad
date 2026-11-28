@@ -622,9 +622,9 @@ private struct TaskbarLabelView: View {
     }
 }
 
-/// A pinned item or a running app. A click opens it, brings it forward, or hides it when it's already in front (as
-/// Windows minimizes it); the mark under a running app is wide for the one in front. Pointing at a running app shows
-/// its windows; right-click gives the tile's menu; drag it along the taskbar to move it.
+/// A pinned item or a running app. A click opens it, brings it forward, or hides it when it's already in front with
+/// a visible window (as Windows minimizes it); the mark under a running app is wide for the one in front. Pointing at
+/// a running app shows its windows; right-click gives the tile's menu; drag it along the taskbar to move it.
 private struct TaskbarIcon: View {
     let url: URL
     @ObservedObject private var front = FrontmostApp.shared
@@ -667,10 +667,15 @@ private struct TaskbarIcon: View {
         .onTapGesture {
             WindowPreviewController.shared.hideNow()
             TaskbarLabel.shared.hover(nil, over: nil)
-            if let app, app.isActive {
+            // Minimizing the last window can leave the app active. Only hide it if a window is still showing;
+            // otherwise let the launcher restore a minimized window on this first click.
+            if let app, app.isActive,
+               WindowCatalog.realWindows(for: app.processIdentifier, askingApp: false).contains(where: { !$0.onOtherSpace }) {
                 Launcher.hide(url)
             } else {
-                activateSelf()          // the taskbar never makes HomePad active, and macOS lets only the active app hand over
+                // Keep focus with an already-active app while restoring its minimized window. Taking it away
+                // first adds a second activation during the restore animation and can make browsers flash blank.
+                if app?.isActive != true { activateSelf() }
                 Launcher.open(url)
             }
         }
