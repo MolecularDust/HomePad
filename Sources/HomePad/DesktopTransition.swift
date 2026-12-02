@@ -1,11 +1,16 @@
 import AppKit
 import ScreenCaptureKit
 import CoreImage
+import os
 
 /// Show the destination scene before the Dock finishes its per-window animation queue. The pre-minimize scene is
 /// retained only in the owning restore batch, in memory, so its windows can reappear together on the next click.
 @MainActor
 final class DesktopTransition {
+    /// A snapshot must never hide a stalled restore or keep Spotlight and other apps behind a frozen desktop.
+    static let maximumDuration: TimeInterval = 3
+    /// Cover ordinary app windows while allowing system UI such as Spotlight to appear above the snapshot.
+    static let coverLevel: NSWindow.Level = .statusBar
     struct Scene {
         fileprivate let frames: [Frame]
     }
@@ -16,6 +21,14 @@ final class DesktopTransition {
     }
     private var panels: [NSPanel] = []
     private var watchdog: Timer?
+    private var localMonitor: Any?
+    private var globalMonitor: Any?
+    private let onInterrupt: () -> Void
+    private let log = Logger(subsystem: "local.mike.HomePad", category: "desktop-transition")
+
+    init(onInterrupt: @escaping () -> Void = {}) {
+        self.onInterrupt = onInterrupt
+    }
 
     /// Returns the original scene for a new minimize batch. A saved restore scene needs no new screen capture.
     func begin(excludingWindowIDs: Set<CGWindowID>, restoring scene: Scene?) async throws -> Scene? {
@@ -89,7 +102,7 @@ final class DesktopTransition {
         for frame in scene.frames {
             let panel = CoverPanel(contentRect: frame.rect, styleMask: [.borderless, .nonactivatingPanel],
                                    backing: .buffered, defer: false)
-            panel.level = .screenSaver
+            panel.level = Self.coverLevel
             panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
             panel.hidesOnDeactivate = false
             panel.isReleasedWhenClosed = false
@@ -100,8 +113,8 @@ final class DesktopTransition {
             panel.alphaValue = 0.999
             panel.hasShadow = false
             panel.animationBehavior = .none
-            // Take clicks while the covered windows are changing, without taking keyboard focus.
-            panel.ignoresMouseEvents = false
+            // The cover is only a picture. Input must always reach the real desktop and windows underneath it.
+            panel.ignoresMouseEvents = true
             let view = NSImageView(frame: NSRect(origin: .zero, size: frame.rect.size))
             view.image = NSImage(cgImage: frame.image, size: frame.rect.size)
             view.imageScaling = .scaleAxesIndependently
@@ -112,10 +125,37 @@ final class DesktopTransition {
             context.duration = 0
             panels.forEach { $0.orderFrontRegardless() }
         }, completionHandler: nil)
-        // Always give the screen back, even if an app stops responding during the operation.
-        watchdog = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.finish() }
+        let input: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: input) { [weak self] event in
+            self?.interrupt(for: event)
+            return event
         }
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: input) { [weak self] event in self?.interrupt(for: event) }
+        // Common modes keep the deadline working while a menu is open or the mouse is tracking.
+        let timer = Timer(timeInterval: Self.maximumDuration, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.log.notice("Desktop transition stopped at its safety deadline")
+                self?.interrupt()
+            }
+        }
+        watchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func interrupt(for event: NSEvent) {
+        // SkyLight's make-key notifications arrive as synthetic mouse events with no real pointer location.
+        // They are part of our own restore sequence, not a user asking to resume work.
+        if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+            guard event.locationInWindow.x.isFinite, event.locationInWindow.y.isFinite else { return }
+        }
+        log.debug("Desktop transition dismissed by input: \(event.type.rawValue)")
+        interrupt()
+    }
+
+    private func interrupt() {
+        guard !panels.isEmpty else { return }
+        onInterrupt()
+        finish()
     }
 
     func finishAfterRendering() async {
@@ -128,6 +168,8 @@ final class DesktopTransition {
     func finish() {
         watchdog?.invalidate()
         watchdog = nil
+        if let localMonitor { NSEvent.removeMonitor(localMonitor); self.localMonitor = nil }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor); self.globalMonitor = nil }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0
             panels.forEach { $0.orderOut(nil) }

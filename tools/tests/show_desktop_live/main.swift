@@ -300,8 +300,47 @@ final class Delegate: NSObject, NSApplicationDelegate {
                 }
                 checks.append(["cycle": cycle, "shadowHandoffVerified": shadowHandoffVerified, "shadowHandoffDifference": shadowHandoffDifference, "layoutWindowsVerified": restoredLayout.order.count, "geometryWindowsVerified": restoredLayout.frames.count, "windowsVisibleMilliseconds": windowsMS, "desktopVisibleMilliseconds": desktopMS, "minimizeMilliseconds": minimizeMS, "restoreMilliseconds": restoreMS, "normalWindowsRestored": second.normal.count + 1, "nonMinimizableWindowsRestored": dialogIDs.count + 1, "originalWindowsVisible": normalIDs.union(dialogIDs).intersection(second.visible).count + 2, "actualButtonPresses": 2, "previouslyMinimizedWindowsPreserved": second.prior.count])
             }
+            await verifyTransitionSafety()
             try! JSONSerialization.data(withJSONObject: checks, options: [.prettyPrinted, .sortedKeys]).write(to: root.appendingPathComponent("results.json"))
         }
+    }
+    @MainActor func verifyTransitionSafety() async {
+        func covers() -> [NSWindow] {
+            NSApp.windows.filter { $0.isVisible && $0.level == DesktopTransition.coverLevel && $0.contentView is NSImageView }
+        }
+        var timedOut = false
+        let timeout = DesktopTransition(onInterrupt: { timedOut = true })
+        _ = try! await timeout.begin(excludingWindowIDs: [], restoring: nil)
+        require(!covers().isEmpty, "deadline fixture must present the real snapshot")
+        require(covers().allSatisfy(\.ignoresMouseEvents), "the snapshot must never intercept mouse input")
+        require(DesktopTransition.coverLevel.rawValue < NSWindow.Level.screenSaver.rawValue, "system UI must not be buried by the snapshot")
+        let start = ProcessInfo.processInfo.systemUptime
+        // A common-mode watchdog must work even while AppKit is tracking a mouse or menu.
+        func trackMouse() { RunLoop.main.run(mode: .eventTracking, before: Date().addingTimeInterval(0.01)) }
+        while !timedOut && ProcessInfo.processInfo.systemUptime - start < DesktopTransition.maximumDuration + 0.5 {
+            trackMouse()
+        }
+        require(timedOut && covers().isEmpty, "a stalled operation must release every screen within the deadline")
+        let timeoutMS = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        var interrupted = false
+        let input = DesktopTransition(onInterrupt: { interrupted = true })
+        _ = try! await input.begin(excludingWindowIDs: [], restoring: nil)
+        var delivered = false
+        let observer = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in delivered = true; return event }
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: local.windowNumber,
+                                    context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0)!
+        NSApp.postEvent(event, atStart: true)
+        let inputStart = ProcessInfo.processInfo.systemUptime
+        while (!interrupted || !delivered) && ProcessInfo.processInfo.systemUptime - inputStart < 0.5 {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        if let observer { NSEvent.removeMonitor(observer) }
+        require(interrupted && delivered && covers().isEmpty, "keyboard input must dismiss the snapshot and still reach the app")
+        input.finish()
+        timeout.finish()
+        let result: [String: Any] = ["timeoutMilliseconds": timeoutMS, "inputMilliseconds": Int((ProcessInfo.processInfo.systemUptime - inputStart) * 1000), "clickThrough": true, "trackingModeDeadline": true, "keyDelivered": delivered]
+        try! JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]).write(to: root.appendingPathComponent("transition-safety.json"))
     }
     @MainActor func waitForBatch(expectedMarker: Bool? = nil) async {
         coverPresentedAt = nil
@@ -317,12 +356,12 @@ final class Delegate: NSObject, NSApplicationDelegate {
             if expectedMarker == true, !local.isMiniaturized,
                local.occlusionState.contains(.visible),
                ((local.contentView as? MarkerView)?.paintCount ?? 0) > paintsBeforeRestore,
-               NSApp.windows.contains(where: { $0.isVisible && $0.level == .screenSaver }) {
+               NSApp.windows.contains(where: { $0.isVisible && $0.level == DesktopTransition.coverLevel }) {
                 drawableUnderCover = true
                 if browserFrames.count >= browserFramesBeforeRestore + 3 { browserRenderingUnderCover = true }
             }
             if let expectedMarker, coverPresentedAt == nil,
-               let panel = NSApp.windows.first(where: { $0.isVisible && $0.level == .screenSaver }),
+               let panel = NSApp.windows.first(where: { $0.isVisible && $0.level == DesktopTransition.coverLevel }),
                let view = panel.contentView as? NSImageView,
                let cgImage = view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                 coverPresentedAt = ProcessInfo.processInfo.systemUptime

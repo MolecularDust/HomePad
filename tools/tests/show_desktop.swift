@@ -44,16 +44,30 @@ final class WindowPreviewController {
 }
 @MainActor final class DesktopTransition {
     struct Scene: Equatable { let identity = UUID() }
+    private let onInterrupt: () -> Void
+    private var interrupted = false
+    private var interruption: Task<Void, Never>?
+    init(onInterrupt: @escaping () -> Void = {}) { self.onInterrupt = onInterrupt }
     func begin(excludingWindowIDs: Set<CGWindowID>, restoring scene: Scene?) async throws -> Scene? {
         if failCapture { throw NSError(domain: "capture-test", code: 1) }
         coverExcludedIDs = excludingWindowIDs
         restoredScene = scene
         locked { covered = true }
         capturedScene = excludingWindowIDs.isEmpty ? nil : Scene()
+        if let interruptAfter {
+            interruption = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(interruptAfter * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self.interrupted = true
+                self.onInterrupt()
+                self.finish()
+            }
+        }
         return capturedScene
     }
     func finish() {
-        require(locked { pendingAnimations == 0 }, "must not reveal unfinished animations")
+        interruption?.cancel()
+        if !interrupted { require(locked { pendingAnimations == 0 }, "must not reveal unfinished animations") }
         locked { covered = false }
     }
     func finishAfterRendering() async { finish() }
@@ -63,6 +77,7 @@ var coverExcludedIDs: Set<CGWindowID> = []
 var restoredScene: DesktopTransition.Scene?
 var capturedScene: DesktopTransition.Scene?
 var failCapture = false
+var interruptAfter: Double?
 var pendingAnimations = 0
 var hiddenApps: Set<pid_t> = []
 var unhideDelay = 0.0
@@ -102,6 +117,8 @@ struct Fixture {
     var settable = true
     var succeeds = true
     var closed = false
+    var staleAfterClose = false
+    var ignoresRestore = false
     var placement: CGRect?
 }
 var fixtures: [Fixture] = []
@@ -137,7 +154,14 @@ func AXUIElementCopyAttributeValue(_ element: AXUIElement, _ attribute: CFString
             value.pointee = fixtures.filter { $0.pid == pid && !$0.closed }.map(\.element) as CFArray
             return .success
         }
-        guard let index = fixtureIndex(element), !fixtures[index].closed else { return .invalidUIElement }
+        guard let index = fixtureIndex(element) else { return .invalidUIElement }
+        if fixtures[index].closed {
+            if fixtures[index].staleAfterClose && name == kAXMinimizedAttribute {
+                value.pointee = kCFBooleanFalse
+                return .success
+            }
+            return .invalidUIElement
+        }
         if name == kAXMinimizedAttribute {
             guard fixtures[index].settable else { return .attributeUnsupported }
             value.pointee = fixtures[index].minimized ? kCFBooleanTrue : kCFBooleanFalse
@@ -210,6 +234,7 @@ func AXUIElementSetAttributeValue(_ element: AXUIElement, _ attribute: CFString,
     if let immediate { return immediate }
     gate.wait()
     let index = locked { fixtureIndex(element)! }
+    if locked({ !minimized && fixtures[index].ignoresRestore }) { return .success }
     locked { pendingAnimations += 1 }
     // Real AX setters acknowledge before animation completion. Complete these on different frames to reproduce
     // the Dock's serial queue and ensure the cover survives until the last state is confirmed.
@@ -324,6 +349,13 @@ add(7, pid: 206, succeeds: false)
 add(8, pid: 207, layer: 25)
 add(12, pid: 200, layer: -2147483648) // Finder's desktop AX element has geometry but no usable window ID.
 fixtures[fixtures.firstIndex { $0.id == 12 }!].reportedID = 0
+// Opera and other apps keep hidden helper windows with the same geometry as visible windows. Their distinct
+// window IDs must keep them out of the minimize batch even though their bounds match a real surface exactly.
+add(13, pid: 200, onScreen: false)
+fixtures[fixtures.firstIndex { $0.id == 13 }!].placement = CGRect(x: 30, y: 100, width: 600, height: 400)
+add(14, pid: 200, onScreen: false)
+fixtures[fixtures.firstIndex { $0.id == 14 }!].reportedID = 0
+fixtures[fixtures.firstIndex { $0.id == 14 }!].placement = CGRect(x: 30, y: 100, width: 600, height: 400)
 Permissions.accessibility = false
 click(expectedChanges: 0)
 require(Permissions.requested && changed.isEmpty, "request permission without changing windows")
@@ -375,6 +407,7 @@ require(Set(changed.map(\.0)) == eligible && changed.allSatisfy { !$0.1 }, "rest
 require(SkyLight.focused.last == 1, "return focus to the original front window after the batch")
 click(expectedChanges: 5)
 fixtures[fixtures.firstIndex { $0.id == 2 }!].closed = true
+fixtures[fixtures.firstIndex { $0.id == 2 }!].staleAfterClose = true
 changed = []
 click(expectedChanges: 4)
 require(Set(changed.map(\.0)) == eligible.subtracting([2]), "closed windows must not block the surviving windows")
@@ -423,5 +456,23 @@ changed = []
 click(expectedChanges: 4)
 require(changed.allSatisfy(\.1), "a restore that completes between clicks must not consume the next minimize click")
 click(expectedChanges: 4)
+// An app can acknowledge restoration but never show its window. Dismissing the cover must stop the 12-second
+// polling loop and avoid stealing focus back from the user's next app, while preserving a retry for the window.
+click(expectedChanges: 4)
+fixtures[fixtures.firstIndex { $0.id == 1 }!].ignoresRestore = true
+interruptAfter = 0.35
+let interruptedStart = ProcessInfo.processInfo.systemUptime
+click(expectedChanges: 4)
+require(ProcessInfo.processInfo.systemUptime - interruptedStart < 1.5, "interrupted restores must stop promptly")
+let focusAfterInterruption = SkyLight.focused.count
+RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+require(SkyLight.focused.count == focusAfterInterruption, "no delayed focus changes after the user interrupts")
+require(fixtures.first { $0.id == 1 }!.minimized, "the ignored restore must still need a retry")
+fixtures[fixtures.firstIndex { $0.id == 1 }!].ignoresRestore = false
+interruptAfter = nil
+changed = []
+click(expectedChanges: 1)
+require(changed.map(\.0) == [1] && !changed[0].1, "the next click must restore the interrupted window")
+print("PASS: input/deadline interruption stops stalled restores, preserves retries, and leaves focus alone; hidden helper IDs and stale closed AX objects are excluded")
 print("PASS: delayed unhide acknowledgements, immediate minimize after restore, late recovery between clicks, genuine unhide failure retry")
 print("PASS: non-minimizable windows, removed CG surfaces, renumbered windows, visible-state verification, timed-out acknowledgements, refreshed window objects, display focus changes, unbacked AppKit window IDs, covered queued animations, capture failure, concurrent minimize and restore (including same-app windows), persistent desktop behavior, permissions, filtering, retry, Spaces, focus, closed windows, repeat-click guard")

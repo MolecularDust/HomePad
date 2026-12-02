@@ -42,7 +42,7 @@ open -n "$TEST_DIR/Fixture.app" --args "$TEST_DIR" A
 open -n "$TEST_DIR/Fixture.app" --args "$TEST_DIR" B
 open -n -W "$TEST_DIR/HomePadProbe.app" --args "$TEST_DIR"
 if [ -f "$TEST_DIR/failure.txt" ]; then cat "$TEST_DIR/failure.txt"; exit 1; fi
-python3 - "$TEST_DIR/results.json" <<'PY'
+python3 - "$TEST_DIR/results.json" "$TEST_DIR/transition-safety.json" <<'PY'
 import sys, json
 from pathlib import Path
 checks=json.loads(Path(sys.argv[1]).read_text())
@@ -55,4 +55,8 @@ for cycle in checks:
     print(f"Cycle {cycle['cycle']}: desktop visible {cycle['desktopVisibleMilliseconds']} ms; windows visible {cycle['windowsVisibleMilliseconds']} ms; minimize settled {cycle['minimizeMilliseconds']} ms; restore settled {cycle['restoreMilliseconds']} ms")
 print('PASS: real tray button, 3 full cycles; native and browser content repaint before uncovering; 10 windows restored with exact stacking order, positions and sizes; 2 pre-minimized windows preserved')
 print(f"Shadow comparisons before and after handoff: {sum(c['shadowHandoffVerified'] for c in checks)}/3 (requires macOS 15.2+)")
+safety=json.loads(Path(sys.argv[2]).read_text())
+assert safety['timeoutMilliseconds'] < 3500 and safety['inputMilliseconds'] < 500
+assert safety['clickThrough'] and safety['trackingModeDeadline'] and safety['keyDelivered']
+print(f"PASS: snapshot passes clicks through; deadline works during mouse tracking ({safety['timeoutMilliseconds']} ms); keyboard input dismisses it without being swallowed ({safety['inputMilliseconds']} ms)")
 PY

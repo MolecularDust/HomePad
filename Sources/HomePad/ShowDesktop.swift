@@ -12,6 +12,14 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
     @Published private(set) var isBusy = false
     private let queue = DispatchQueue(label: "local.mike.HomePad.show-desktop", qos: .userInitiated)
 
+    /// Input or the cover's deadline stops further window/focus changes without racing a second batch.
+    private final class Operation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    }
+
     private struct Window {
         var id: CGWindowID
         let pid: pid_t
@@ -82,7 +90,8 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
                 }
             }
             guard SkyLight.visibleSpaces == desktop else { self.isBusy = false; return }
-            let transition = DesktopTransition()
+            let operation = Operation()
+            let transition = DesktopTransition(onInterrupt: { operation.cancel() })
             let originalScene: DesktopTransition.Scene?
             do { originalScene = try await transition.begin(excludingWindowIDs: Set(windows?.map(\.id) ?? []), restoring: scene) }
             catch {
@@ -93,16 +102,20 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
             }
             self.queue.async {
                 defer {
+                    if operation.isCancelled, let batch = self.minimized[desktop] {
+                        self.minimized[desktop] = Batch(windows: batch.windows, hidden: batch.hidden, scene: nil,
+                                                       layout: batch.layout, focus: batch.focus)
+                    }
                     Task { @MainActor in
                         await transition.finishAfterRendering()
                         self.isBusy = false
                     }
                 }
-                guard SkyLight.visibleSpaces == desktop else { return }
+                guard !operation.isCancelled, SkyLight.visibleSpaces == desktop else { return }
                 let key = desktop
                 if let batch = self.minimized.removeValue(forKey: key), !batch.windows.isEmpty || !batch.hidden.isEmpty {
                     self.log.notice("Restoring desktop batch: \(batch.windows.count) windows; \(batch.hidden.count) hidden apps")
-                    self.restore(batch, on: desktop)
+                    self.restore(batch, on: desktop, operation: operation)
                 } else {
                     let windows = windows ?? []
                     // Remember stable IDs before making any changes. An app can apply the request but time out
@@ -110,22 +123,24 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
                     if !windows.isEmpty { self.minimized[key] = Batch(windows: windows, hidden: [], scene: originalScene, focus: focus) }
                     self.log.notice("Saving desktop batch: \(windows.count) windows")
                     let normal = windows.filter(\.canMinimize)
-                    let changed = Self.change(normal, minimized: true, on: desktop)
+                    let changed = Self.change(normal, minimized: true, on: desktop, operation: operation)
+                    guard !operation.isCancelled else { return }
                     // Non-minimizable windows (such as a document's modal dialog) still have to leave the desktop.
                     // Remember the affected app explicitly so the restore click reverses this fallback too.
                     // A custom accessibility setter may report a minimized state without removing the surface.
                     // Give a completed frame a chance to flush, then require the window to have actually left.
                     Thread.sleep(forTimeInterval: 0.04)
+                    guard !operation.isCancelled else { return }
                     let stillVisible = Self.visibleWindows()
                     let unsupported = windows.filter { !$0.canMinimize }
                         + zip(normal, changed).filter { !$0.1 || Self.isVisible($0.0, in: stillVisible) }.map { $0.0 }
-                    Self.orderLocalWindows(unsupported, visible: false)
-                    let hidden = Self.hideApplications(Set(unsupported.map(\.pid)))
+                    Self.orderLocalWindows(unsupported, visible: false, operation: operation)
+                    let hidden = Self.hideApplications(Set(unsupported.map(\.pid)), operation: operation)
                     if !windows.isEmpty || !hidden.isEmpty { self.minimized[key] = Batch(windows: windows, hidden: hidden, scene: originalScene, focus: focus) }
                     // AXHidden can change before the compositor removes the app's last surface. Keep the cover up
                     // through that final frame too, rather than revealing a window that is still disappearing.
                     let deadline = Date().addingTimeInterval(2)
-                    while SkyLight.visibleSpaces == desktop, Date() < deadline {
+                    while !operation.isCancelled, SkyLight.visibleSpaces == desktop, Date() < deadline {
                         let visible = Self.visibleWindows()
                         if !windows.contains(where: { Self.isVisible($0, in: visible) }) { break }
                         Thread.sleep(forTimeInterval: 0.01)
@@ -135,24 +150,36 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func restore(_ batch: Batch, on desktop: [Int]) {
+    private func restore(_ batch: Batch, on desktop: [Int], operation: Operation) {
+        defer {
+            if operation.isCancelled {
+                // Keep the undo record, but never replay the old picture after the user has resumed work.
+                minimized[desktop] = Batch(windows: batch.windows, hidden: batch.hidden, scene: nil,
+                                           layout: batch.layout, focus: batch.focus)
+                log.notice("Desktop restore interrupted; retained batch for retry")
+            }
+        }
         // Apps may replace Accessibility objects when a window is minimized. Rebind by process + window ID and
         // attempt restoration even if a stale object claims the window is already restored or no longer exists.
-        Self.unhideApplications(batch.hidden)
-        Self.orderLocalWindows(batch.windows.filter { !$0.canMinimize }, visible: true)
+        Self.unhideApplications(batch.hidden, operation: operation)
+        guard !operation.isCancelled else { return }
+        Self.orderLocalWindows(batch.windows.filter { !$0.canMinimize }, visible: true, operation: operation)
         let targets = Self.refresh(batch.windows.filter(\.canMinimize))
-        let restored = Self.change(targets, minimized: false, on: desktop)
+        let restored = Self.change(targets, minimized: false, on: desktop, operation: operation)
+        guard !operation.isCancelled else { return }
         var remaining = zip(targets, restored).filter { !$0.1 }.map { $0.0 }
         var other = Self.refresh(batch.windows.filter { !$0.canMinimize })
         let revealDeadline = Date().addingTimeInterval(2)
-        while !other.isEmpty, SkyLight.visibleSpaces == desktop, Date() < revealDeadline {
+        while !other.isEmpty, !operation.isCancelled, SkyLight.visibleSpaces == desktop, Date() < revealDeadline {
             let visible = Self.visibleWindows()
             other = other.filter { !Self.isVisible($0, in: visible) }
             if !other.isEmpty { Thread.sleep(forTimeInterval: 0.01); other = Self.refresh(other) }
         }
         remaining += other
-        Self.restoreLayout(Self.refresh(batch.layout), on: desktop)
-        if SkyLight.visibleSpaces == desktop { Self.restoreFocus(batch.focus, layout: batch.layout) }
+        guard !operation.isCancelled else { return }
+        Self.restoreLayout(Self.refresh(batch.layout), on: desktop, operation: operation)
+        guard !operation.isCancelled else { return }
+        if SkyLight.visibleSpaces == desktop { Self.restoreFocus(batch.focus, layout: batch.layout, operation: operation) }
         // An unhide acknowledgement is only an early snapshot. Reconcile after the windows, layout and focus have
         // settled; otherwise an app that has already reappeared leaves an empty retry that consumes the next click.
         let pending = Self.pendingRestore(windows: remaining, hidden: batch.hidden, layout: batch.layout)
@@ -208,11 +235,12 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         return Focus(pid: pid, windowID: id)
     }
 
-    private static func restoreFocus(_ focus: Focus?, layout: [Window]) {
-        guard let focus, NSRunningApplication(processIdentifier: focus.pid) != nil else { return }
+    private static func restoreFocus(_ focus: Focus?, layout: [Window], operation: Operation) {
+        guard !operation.isCancelled, let focus, NSRunningApplication(processIdentifier: focus.pid) != nil else { return }
         let original = layout.first { $0.pid == focus.pid && $0.id == focus.windowID }
         let id = original.flatMap { refresh([$0]).first?.id } ?? focus.windowID
         let visible = visibleWindows()
+        guard !operation.isCancelled else { return }
         if let id, visible.contains(where: { $0[kCGWindowOwnerPID as String] as? pid_t == focus.pid && $0[kCGWindowNumber as String] as? CGWindowID == id }) {
             SkyLight.raisePreservingOthers(window: id, pid: focus.pid)
         } else {
@@ -260,16 +288,25 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
                       let id = $0[kCGWindowNumber as String] as? CGWindowID else { return false }
                 return ids.contains(id)
             }
-            return windows.compactMap { element in
+            let identified = windows.map { element -> (element: AXUIElement, id: CGWindowID?) in
+                AXUIElementSetMessagingTimeout(element, 1)
+                return (element, RemoteAX.windowID(of: element))
+            }
+            // Claim exact IDs first. Hidden helpers can share a real window's geometry, including helpers with
+            // no usable ID; they must never create a second restore target for an already identified surface.
+            let exact = identified.filter { $0.id.map { ids.contains($0) } ?? false }
+            let unknown = identified.filter { $0.id == nil || $0.id == 0 }
+            var unmatched = ids
+            return (exact + unknown).compactMap { element, reportedID in
                 let frame = frame(element)
-                let reportedID = RemoteAX.windowID(of: element)
                 let matchedID = surfaces.first { info in
-                    guard let frame, let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                    guard let number = info[kCGWindowNumber as String] as? CGWindowID, unmatched.contains(number),
+                          let frame, let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                           let rect = CGRect(dictionaryRepresentation: bounds) else { return false }
                     return near(frame, rect)
                 }?[kCGWindowNumber as String] as? CGWindowID
-                guard let id = reportedID.flatMap({ ids.contains($0) ? $0 : nil }) ?? matchedID else { return nil }
-                AXUIElementSetMessagingTimeout(element, 1)
+                guard let id = reportedID.flatMap({ ids.contains($0) ? $0 : nil }) ?? matchedID,
+                      unmatched.remove(id) != nil else { return nil }
                 var settable = DarwinBoolean(false)
                 guard bool(element, kAXMinimizedAttribute) != true,
                       bool(element, "AXFullScreen") != true else { return nil }
@@ -316,6 +353,7 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
                     return updated
                 }
             }
+            guard NSRunningApplication(processIdentifier: saved.pid) != nil else { return nil }
             guard let elements = byPID[saved.pid] else { return saved }
             let exact = elements.first { CFEqual($0, old) || RemoteAX.windowID(of: $0) == saved.id }
             let geometry = elements.filter { element in
@@ -337,26 +375,31 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
                 updated.title = string(match, kAXTitleAttribute) ?? saved.title
                 return updated
             }
-            if state(saved).value != nil || alive == nil || alive?[saved.pid]?.contains(saved.id) == true { return saved }
+            let oldState = state(saved)
+            if oldState.value == false, let alive, alive[saved.pid]?.contains(saved.id) != true {
+                return nil // Closed windows can leave AX objects that still answer "not minimized".
+            }
+            if oldState.exists || alive == nil || alive?[saved.pid]?.contains(saved.id) == true { return saved }
             return nil // No live AX object, matching replacement, or CG surface remains.
         }
     }
 
-    private static func change(_ windows: [Window], minimized: Bool, on desktop: [Int]) -> [Bool] {
+    private static func change(_ windows: [Window], minimized: Bool, on desktop: [Int], operation: Operation) -> [Bool] {
         // Keep apps visible while sending minimize requests. Some apps accept but ignore AXMinimized when hidden.
         // The transition cover, rather than application hiding, masks the Dock's animation queue.
         let attempted = parallel(windows) { window -> AXError? in
-            guard SkyLight.visibleSpaces == desktop else { return nil }
+            guard !operation.isCancelled, SkyLight.visibleSpaces == desktop else { return nil }
             if let element = window.element {
                 // Use the window picker's established restore sequence: some background apps accept the setter
                 // without bringing their window back until it is focused and raised explicitly.
                 if !minimized { SkyLight.focus(window: window.id, pid: window.pid) }
                 let result = AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString,
                                                         minimized ? kCFBooleanTrue : kCFBooleanFalse)
-                if !minimized { AXUIElementPerformAction(element, kAXRaiseAction as CFString) }
+                if !minimized && !operation.isCancelled { AXUIElementPerformAction(element, kAXRaiseAction as CFString) }
                 return result
             }
             return DispatchQueue.main.sync {
+                guard !operation.isCancelled else { return nil }
                 guard let local = window.localWindow ?? NSApp.window(withWindowNumber: Int(window.id)) else { return .invalidUIElement }
                 if minimized { local.miniaturize(nil) } else { local.deminiaturize(nil) }
                 return .success
@@ -366,16 +409,18 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         // the actual states agree; a closed window is complete, while a temporarily unresponsive app is retried.
         var pending = zip(windows, attempted).filter { $0.1 == .success || $0.1 == .cannotComplete }.map { $0.0 }
         let deadline = Date().addingTimeInterval(12)
-        while !pending.isEmpty, SkyLight.visibleSpaces == desktop, Date() < deadline {
+        while !pending.isEmpty, !operation.isCancelled, SkyLight.visibleSpaces == desktop, Date() < deadline {
             let states = parallel(pending) { state($0).value }
             let needsRefresh = states.contains { $0 == nil }
             let visible = minimized ? nil : visibleWindows()
             pending = zip(pending, states).filter { $0.1 != minimized || (!minimized && !isVisible($0.0, in: visible ?? [])) }.map { $0.0 }
+            if operation.isCancelled { break }
             if needsRefresh || !minimized { pending = refresh(pending) }
             if !pending.isEmpty { Thread.sleep(forTimeInterval: 0.01) }
         }
         // The observed state, not the setter's return code, decides whether restoration is complete. Unknown or
         // invalid objects stay in the restore list for another attempt instead of silently losing the window.
+        guard !operation.isCancelled else { return windows.map { _ in false } }
         let final = refresh(windows)
         let visible = minimized ? [] : visibleWindows()
         let states = parallel(final) { window -> Bool in
@@ -391,8 +436,8 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     }
 
-    private static func restoreLayout(_ saved: [Window], on desktop: [Int]) {
-        guard SkyLight.visibleSpaces == desktop else { return }
+    private static func restoreLayout(_ saved: [Window], on desktop: [Int], operation: Operation) {
+        guard !operation.isCancelled, SkyLight.visibleSpaces == desktop else { return }
         let visible = visibleWindows()
         let windows = saved.filter { isVisible($0, in: visible) }
         let levels = Dictionary(visible.compactMap { info -> (CGWindowID, Int)? in
@@ -402,7 +447,7 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         }, uniquingKeysWith: { first, _ in first })
         // Live AX geometry is for matching replacement objects; it must not replace the pre-minimize placement.
         _ = parallel(windows) { window -> Bool in
-            guard SkyLight.visibleSpaces == desktop, let original = window.originalFrame else { return false }
+            guard !operation.isCancelled, SkyLight.visibleSpaces == desktop, let original = window.originalFrame else { return false }
             guard let element = window.element else {
                 return DispatchQueue.main.sync {
                     guard let local = window.localWindow else { return false }
@@ -422,13 +467,13 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
             }
             return true
         }
-        guard SkyLight.visibleSpaces == desktop else { return }
+        guard !operation.isCancelled, SkyLight.visibleSpaces == desktop else { return }
         // Ordinary activation can raise an app's other windows too. Activate without raising siblings and rebuild
         // the complete stack, including interleaved apps and non-minimizable windows, from back to front.
         // Only ordering is serialized, under the cover;
         // the actual minimize/restore requests remain concurrent.
         for window in windows.reversed() {
-            guard SkyLight.visibleSpaces == desktop else { return }
+            guard !operation.isCancelled, SkyLight.visibleSpaces == desktop else { return }
             SkyLight.raisePreservingOthers(window: window.id, pid: window.pid)
             if let element = window.element {
                 AXUIElementPerformAction(element, kAXRaiseAction as CFString)
@@ -439,7 +484,7 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
             // can otherwise overtake it, recreating the same random order despite serial AX calls.
             let peers = Set(windows.filter { levels[$0.id] == levels[window.id] }.map(\.id))
             let deadline = Date().addingTimeInterval(0.4)
-            while SkyLight.visibleSpaces == desktop, Date() < deadline {
+            while !operation.isCancelled, SkyLight.visibleSpaces == desktop, Date() < deadline {
                 let first = visibleWindows().compactMap { $0[kCGWindowNumber as String] as? CGWindowID }.first { peers.contains($0) }
                 if first == window.id { break }
                 Thread.sleep(forTimeInterval: 0.005)
@@ -477,38 +522,40 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         abs(a.minX - b.minX) < 4 && abs(a.minY - b.minY) < 4 && abs(a.width - b.width) < 4 && abs(a.height - b.height) < 4
     }
 
-    private static func hideApplications(_ pids: Set<pid_t>) -> [HiddenApplication] {
+    private static func hideApplications(_ pids: Set<pid_t>, operation: Operation) -> [HiddenApplication] {
         let applications = parallel(Array(pids)) { pid -> HiddenApplication? in
-            guard pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+            guard !operation.isCancelled, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 1)
-            guard bool(app, kAXHiddenAttribute) == false else { return nil }
+            guard bool(app, kAXHiddenAttribute) == false, !operation.isCancelled else { return nil }
             _ = AXUIElementSetAttributeValue(app, kAXHiddenAttribute as CFString, kCFBooleanTrue)
-            DispatchQueue.main.sync { _ = NSRunningApplication(processIdentifier: pid)?.hide() }
+            DispatchQueue.main.sync { if !operation.isCancelled { _ = NSRunningApplication(processIdentifier: pid)?.hide() } }
             return HiddenApplication(pid: pid, element: app)
         }.compactMap { $0 }
         let deadline = Date().addingTimeInterval(2)
         var pending = applications
-        while !pending.isEmpty, Date() < deadline {
+        while !pending.isEmpty, !operation.isCancelled, Date() < deadline {
             pending = pending.filter { bool($0.element, kAXHiddenAttribute) != true }
             if !pending.isEmpty { Thread.sleep(forTimeInterval: 0.01) }
         }
         return applications // Retain the undo record even if the app's acknowledgement is late.
     }
 
-    private static func orderLocalWindows(_ windows: [Window], visible: Bool) {
+    private static func orderLocalWindows(_ windows: [Window], visible: Bool, operation: Operation) {
         DispatchQueue.main.sync {
             for window in windows where window.element == nil {
+                guard !operation.isCancelled else { return }
                 guard let local = window.localWindow ?? NSApp.window(withWindowNumber: Int(window.id)) else { continue }
                 if visible { local.orderFrontRegardless() } else { local.orderOut(nil) }
             }
         }
     }
 
-    private static func unhideApplications(_ applications: [HiddenApplication]) {
+    private static func unhideApplications(_ applications: [HiddenApplication], operation: Operation) {
         _ = parallel(applications) { app in
+            guard !operation.isCancelled else { return }
             _ = AXUIElementSetAttributeValue(app.element, kAXHiddenAttribute as CFString, kCFBooleanFalse)
-            DispatchQueue.main.sync { _ = NSRunningApplication(processIdentifier: app.pid)?.unhide() }
+            DispatchQueue.main.sync { if !operation.isCancelled { _ = NSRunningApplication(processIdentifier: app.pid)?.unhide() } }
         }
     }
 
