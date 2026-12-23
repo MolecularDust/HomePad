@@ -456,6 +456,17 @@ changed = []
 click(expectedChanges: 4)
 require(changed.allSatisfy(\.1), "a restore that completes between clicks must not consume the next minimize click")
 click(expectedChanges: 4)
+// A browser panel can dismiss itself on hide but stay in the app's AX list and CG inventory.
+click(expectedChanges: 4)
+visible.removeAll { $0[kCGWindowNumber as String] as? CGWindowID == 6 }
+let revealStart = ProcessInfo.processInfo.systemUptime
+click(expectedChanges: 4)
+require(hiddenApps.isEmpty, "unhide the browser even if its transient panel disappeared")
+require(ProcessInfo.processInfo.systemUptime - revealStart < 1.5, "avoid waiting two seconds for a dismissed panel")
+changed = []
+click(expectedChanges: 4)
+require(changed.allSatisfy(\.1), "a stale non-minimizable panel must not trap subsequent clicks in restore")
+click(expectedChanges: 4)
 // An app can acknowledge restoration but never show its window. Dismissing the cover must stop the 12-second
 // polling loop and avoid stealing focus back from the user's next app, while preserving a retry for the window.
 click(expectedChanges: 4)

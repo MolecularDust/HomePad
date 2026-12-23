@@ -172,7 +172,7 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         let revealDeadline = Date().addingTimeInterval(2)
         while !other.isEmpty, !operation.isCancelled, SkyLight.visibleSpaces == desktop, Date() < revealDeadline {
             let visible = Self.visibleWindows()
-            other = other.filter { !Self.isVisible($0, in: visible) }
+            other = other.filter { Self.needsRestore($0, in: visible) }
             if !other.isEmpty { Thread.sleep(forTimeInterval: 0.01); other = Self.refresh(other) }
         }
         remaining += other
@@ -207,10 +207,20 @@ final class ShowDesktop: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private static func needsRestore(_ window: Window, in visible: [[String: Any]]) -> Bool {
+        // For remote windows without a minimize setter we only hid the app. A transient panel can
+        // disappear on hide and remain in AXWindows forever. Once the app is unhidden there's no
+        // window operation to retry. Local panels, in contrast, were individually ordered out.
+        if !window.canMinimize, window.element != nil {
+            return !isVisible(window, in: visible) && NSRunningApplication(processIdentifier: window.pid)?.isHidden == true
+        }
+        return !isVisible(window, in: visible) || state(window).value == true
+    }
+
     private static func pendingRestore(windows: [Window], hidden: [HiddenApplication], layout: [Window])
         -> (windows: [Window], hidden: [HiddenApplication]) {
         let visible = visibleWindows()
-        let remaining = refresh(windows).filter { !isVisible($0, in: visible) || state($0).value == true }
+        let remaining = refresh(windows).filter { needsRestore($0, in: visible) }
         let pendingPIDs = Set(remaining.map(\.pid))
         let visiblePIDs = Set(layout.filter { isVisible($0, in: visible) }.map(\.pid))
         let stillHidden = parallel(hidden) { app -> Bool in
